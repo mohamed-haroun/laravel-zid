@@ -1,0 +1,50 @@
+{
+    "name": "mohamed-haroun/laravel-zid",
+    "description": "Laravel client for the Zid (زد) store API: OAuth, products, orders, customers and webhooks.",
+    "keywords": ["laravel", "zid", "zid.sa", "saudi", "ecommerce", "api", "oauth", "webhooks"],
+    "license": "MIT",
+    "homepage": "https://github.com/mohamed-haroun/laravel-zid",
+    "authors": [
+        {
+            "name": "Mohamed Haroun",
+            "homepage": "https://mohamedharoun.site"
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "illuminate/http": "^12.0|^13.0",
+        "illuminate/support": "^12.0|^13.0"
+    },
+    "require-dev": {
+        "orchestra/testbench": "^10.0|^11.0",
+        "phpunit/phpunit": "^11.0|^12.0|^13.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "MohamedHaroun\\Zid\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "MohamedHaroun\\Zid\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "vendor/bin/phpunit"
+    },
+    "extra": {
+        "laravel": {
+            "providers": [
+                "MohamedHaroun\\Zid\\ZidServiceProvider"
+            ],
+            "aliases": {
+                "Zid": "MohamedHaroun\\Zid\\Facades\\Zid"
+            }
+        }
+    },
+    "config": {
+        "sort-packages": true
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
