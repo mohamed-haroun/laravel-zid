@@ -33,11 +33,11 @@ class ClientTest extends TestCase
         });
     }
 
-    public function test_me_endpoint(): void
+    public function test_me_endpoint_is_the_profile_path(): void
     {
         Http::fake(['api.zid.sa/*' => Http::response(['status' => 'object'])]);
         $this->client()->account()->me();
-        Http::assertSent(fn (Request $r) => $r->url() === 'https://api.zid.sa/v1/managers/account/me');
+        Http::assertSent(fn (Request $r) => $r->url() === 'https://api.zid.sa/v1/managers/account/profile');
     }
 
     public function test_invalid_locale_falls_back_to_en(): void
