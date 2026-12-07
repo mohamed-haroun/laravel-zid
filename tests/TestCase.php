@@ -8,6 +8,14 @@ use Orchestra\Testbench\TestCase as Orchestra;
 
 abstract class TestCase extends Orchestra
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        // A test that forgets to fake a URL should fail, not reach Zid.
+        \Illuminate\Support\Facades\Http::preventStrayRequests();
+    }
+
     protected function getPackageProviders($app): array
     {
         return [ZidServiceProvider::class];

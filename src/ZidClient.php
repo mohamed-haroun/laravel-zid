@@ -11,6 +11,7 @@ use MohamedHaroun\Zid\Resources\Account;
 use MohamedHaroun\Zid\Resources\Customers;
 use MohamedHaroun\Zid\Resources\Orders;
 use MohamedHaroun\Zid\Resources\Products;
+use MohamedHaroun\Zid\Resources\Subscriptions;
 use MohamedHaroun\Zid\Resources\Webhooks;
 
 /**
@@ -54,6 +55,14 @@ class ZidClient
     public function webhooks(): Webhooks
     {
         return new Webhooks($this, (string) ($this->config['app_id'] ?? ''));
+    }
+
+    /**
+     * The merchant's subscription to your app. Needs the third_subscription_read scope.
+     */
+    public function subscription(): Subscriptions
+    {
+        return new Subscriptions($this);
     }
 
     /**
@@ -105,21 +114,61 @@ class ZidClient
      * @param  array<string, mixed>  $options
      * @return array<string, mixed>
      */
+    /**
+     * @param  array<string, mixed>  $options
+     * @return array<string, mixed>
+     */
     protected function send(string $method, string $path, array $options, bool $productHeaders): array
     {
-        $response = $this->pending($productHeaders)->send(
-            $method,
-            rtrim((string) ($this->config['base_url'] ?? 'https://api.zid.sa/v1'), '/').'/'.ltrim($path, '/'),
-            $options,
-        );
+        $url = rtrim((string) ($this->config['base_url'] ?? 'https://api.zid.sa/v1'), '/').'/'.ltrim($path, '/');
 
-        if ($response->failed()) {
-            throw $this->exceptionFor($response);
+        $times = (int) ($this->config['retry']['times'] ?? 2);
+        $attempts = max(1, $times + 1);
+
+        for ($attempt = 1; ; $attempt++) {
+            $response = $this->pending($productHeaders)->send($method, $url, $options);
+
+            if (! $response->failed()) {
+                $json = $response->json();
+
+                return is_array($json) ? $json : [];
+            }
+
+            $exception = $this->exceptionFor($response);
+
+            // Retrying a 401, 403 or 422 only burns the rate limit: the answer
+            // will not change. Zid rate-limits 60 requests per minute per app
+            // per store, so a retry waits for Retry-After when it is given.
+            if ($attempt >= $attempts || ! $this->retryable($response)) {
+                throw $exception;
+            }
+
+            $this->pause($response, $attempt);
         }
+    }
 
-        $json = $response->json();
+    protected function retryable(Response $response): bool
+    {
+        $status = $response->status();
 
-        return is_array($json) ? $json : [];
+        return $status === 429 || $status === 408 || $status >= 500;
+    }
+
+    protected function pause(Response $response, int $attempt): void
+    {
+        $cap = (int) ($this->config['retry']['max_wait_ms'] ?? 5000);
+        $base = (int) ($this->config['retry']['sleep_ms'] ?? 500);
+
+        $retryAfter = $response->header('Retry-After');
+        $ms = is_numeric($retryAfter)
+            ? (int) round((float) $retryAfter * 1000)
+            : $base * (2 ** ($attempt - 1));
+
+        $ms = max(0, min($ms, $cap));
+
+        if ($ms > 0) {
+            usleep($ms * 1000);
+        }
     }
 
     protected function pending(bool $productHeaders): PendingRequest
@@ -177,6 +226,7 @@ class ZidClient
             $status,
             $body,
             $code,
+            $this->extractFields($body),
         );
     }
 
@@ -192,6 +242,36 @@ class ZidClient
         $code = $body['message']['code'] ?? $body['error']['code'] ?? null;
 
         return is_scalar($code) ? (string) $code : null;
+    }
+
+    /**
+     * Field errors from a 422: {error: {fields: {field: [messages]}}}.
+     *
+     * @param  array<string, mixed>|null  $body
+     * @return array<string, list<string>>
+     */
+    protected function extractFields(?array $body): array
+    {
+        $fields = $body['error']['fields'] ?? $body['errors'] ?? null;
+
+        if (! is_array($fields)) {
+            return [];
+        }
+
+        $out = [];
+
+        foreach ($fields as $field => $messages) {
+            if (! is_string($field)) {
+                continue;
+            }
+
+            $out[$field] = array_values(array_map(
+                fn ($m) => is_scalar($m) ? (string) $m : (json_encode($m) ?: ''),
+                is_array($messages) ? $messages : [$messages],
+            ));
+        }
+
+        return $out;
     }
 
     /**

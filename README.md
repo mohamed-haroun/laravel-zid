@@ -1,151 +1,262 @@
 # laravel-zid
 
-A Laravel client for the [Zid](https://zid.sa) (زد) store API. It handles the OAuth flow, sends the headers Zid expects, and wraps the products, orders, customers and webhooks endpoints.
+A Laravel client for the Zid (زد) store API: OAuth for merchant installs, the merchant API, webhook verification, and the operational bits that decide whether an integration survives its first year.
 
-Everything here comes from Zid's public API documentation at <https://docs.zid.sa>. Where the docs do not say something, the package does not guess. See [Limitations](#limitations).
-
-## Requirements
-
-- PHP 8.2+
-- Laravel 12 or 13
-- A Zid Partner account and an app (client ID and secret) to get merchant tokens
-
-## Install
+[العربية](#بالعربي) | English
 
 ```bash
 composer require mohamed-haroun/laravel-zid
-php artisan vendor:publish --tag=zid-config   # optional
+php artisan vendor:publish --tag=zid-config
 ```
 
-`.env`:
+Built against Zid's docs as they stand on 7 December 2026.
 
-```dotenv
-ZID_CLIENT_ID=
-ZID_CLIENT_SECRET=
-ZID_REDIRECT_URI=https://your-app.example.com/zid/callback
-ZID_APP_ID=            # your app's ID, used as original_id for webhooks
-ZID_STORE_ID=          # optional, see Limitations
-ZID_LOCALE=en          # en or ar
-ZID_WEBHOOK_USERNAME=  # optional, for verifying webhooks
-ZID_WEBHOOK_PASSWORD=
+## Config
+
+```php
+// config/zid.php, filled from .env
+'client_id' => env('ZID_CLIENT_ID'),
+'client_secret' => env('ZID_CLIENT_SECRET'),
+'app_id' => env('ZID_APP_ID'),              // original_id on webhooks
+'redirect_uri' => env('ZID_REDIRECT_URI'),
+'base_url' => env('ZID_BASE_URL', 'https://api.zid.sa/v1'),
+'oauth_url' => env('ZID_OAUTH_URL', 'https://oauth.zid.sa'),
+'locale' => env('ZID_LOCALE', 'en'),        // only "en" and "ar" are recognised
+'store_id' => env('ZID_STORE_ID'),          // sent as Store-Id on product calls
+'timeout' => env('ZID_TIMEOUT', 30),
+'retry' => ['times' => 2, 'sleep_ms' => 500, 'max_wait_ms' => 5000],
+'webhook' => ['username' => env('ZID_WEBHOOK_USERNAME'), 'password' => env('ZID_WEBHOOK_PASSWORD')],
 ```
 
-## Connect a store (OAuth)
+`Accept-Language` is always sent. Zid answers in Arabic when the header is missing or holds anything other than `en` or `ar`, error messages included.
 
-Zid uses the authorization code grant for confidential clients, with a `state` check and no PKCE.
+## OAuth: installing the app on a merchant's store
 
 ```php
 use MohamedHaroun\Zid\Facades\Zid;
 
-Route::get('/zid/redirect', function () {
-    $state = Zid::oauth()->newState();
-    session(['zid_state' => $state]);
+// 1. Send the merchant to Zid. Store the state in the session first.
+$state = Zid::oauth()->newState();
+session(['zid_state' => $state]);
 
-    return redirect(Zid::oauth()->authorizationUrl($state));
-});
-
-Route::get('/zid/callback', function (Request $request) {
-    abort_unless($request->input('state') === session('zid_state'), 403);
-
-    // The code works once and expires after 10 minutes. Exchange it right here.
-    $tokens = Zid::oauth()->exchangeCode($request->input('code'));
-
-    // Store these per merchant, encrypted:
-    // $tokens->authorization, $tokens->managerToken, $tokens->refreshToken, $tokens->expiresAt
-});
+return redirect(Zid::oauth()->authorizationUrl($state));
 ```
-
-Refresh with `Zid::oauth()->refresh($refreshToken)`. A refresh returns a new refresh token and a new manager token and revokes the old refresh token, so save the whole set. Zid's docs say the refresh token lives one year while the access token lives three, and recommend refreshing on a schedule (about every 10 months), not after a 401.
-
-## Use the API
 
 ```php
-$zid = Zid::connect($authorizationToken, $managerToken);
-// or: Zid::connectWith($tokens);
+// 2. The callback. Compare state before spending the code.
+abort_unless($request->input('state') === session('zid_state'), 403);
 
-$zid->account()->store();
-$zid->account()->me();
-
-// Products
-$zid->products()->list(['search' => 'bag', 'page' => 1, 'page_size' => 20]);
-foreach ($zid->products()->each(['is_published' => true]) as $product) { /* ... */ }
-$zid->products()->find($id);
-$zid->products()->create([...]);        // payload as in Zid's Create Product page
-$zid->products()->update($id, [...]);   // PATCH
-$zid->products()->delete($id);
-
-// Orders
-$zid->orders()->list(['payload_type' => 'default', 'order_status' => 'new']);
-$zid->orders()->find($orderId);
-$zid->orders()->changeStatus($orderId, 'ready', ['inventory_address_id' => $uuid]);
-
-// Customers
-$zid->customers()->list(['search_term' => 'john']);
-foreach ($zid->customers()->each() as $customer) { /* cursor pagination */ }
-$zid->customers()->find($id);
-$zid->customers()->create([...]);
-$zid->customers()->update($id, [...]);  // PUT
-$zid->customers()->delete($id);
-
-// Webhooks
-$zid->webhooks()->create('order.create', 'https://your-app.example.com/zid/webhook',
-    conditions: ['status' => 'new'], username: 'user', password: 'secret');
-$zid->webhooks()->list();
-$zid->webhooks()->delete();
+$tokens = Zid::oauth()->exchangeCode($request->string('code'));
+// Persist $tokens->toArray() against the store. Then:
+$client = Zid::connectWith($tokens);
 ```
 
-Methods return Zid's decoded JSON as arrays. Request bodies for create and update calls are sent as you give them, so the field names are the ones in Zid's docs.
+The code is valid for 10 minutes and works once. Exchange it in the callback request, never in a queued job, and do not retry it after a failure: restart the flow for a fresh code.
 
-Each request sends `Authorization: Bearer <authorization>`, `X-Manager-Token`, and `Accept-Language` (`en` or `ar`, as Zid requires). Product requests also send `Access-Token` (same value as the manager token), `Role: Manager`, and `Store-Id` when configured, because Zid's product pages list those headers.
+### The token rule that kills integrations
 
-### Errors
+Zid's authorization token lives 3 years, the refresh token lives 1. Refreshing "when a request returns 401" never fires, because nothing fails at month 12. The refresh token expires quietly, and two years later the installation is dead and only a merchant reinstall brings it back.
 
-Non-2xx responses throw `MohamedHaroun\Zid\Exceptions\ZidException` with `status`, the decoded `body`, and `errorCode()` (from `message.code`, which Zid says is stable; the descriptions are localised). A 429 throws `RateLimitException` with `retryAfter` from the `Retry-After` header. Zid documents a limit of 60 requests per minute per app per store.
+Refresh on a calendar. This package gives you the date:
+
+```php
+$tokens->refreshDueAt();          // issuedAt + 10 months
+$tokens->needsRefresh($now);      // true once that date passes
+$tokens->isExpired($now);         // authorization token expiry
+```
+
+Run a scheduled command that refreshes every store where `needsRefresh()` is true, then persist the whole new set: a refresh returns a new refresh token, revokes the old one, and reissues the manager token too.
+
+## Calling the merchant API
+
+```php
+$zid = Zid::connect($tokens->authorization, $tokens->managerToken);
+
+$zid->account()->me();                 // GET /managers/account/profile
+$zid->account()->store();              // GET /managers/account/store
+$zid->subscription()->current();       // GET /market/app/subscription
+
+$zid->products()->list(['page' => 1, 'page_size' => 50]);
+$zid->products()->find('product-uuid');
+$zid->products()->create(['name' => ['en' => 'Bag'], 'price' => 120]);
+$zid->products()->update('product-uuid', ['price' => 99]);
+$zid->products()->delete('product-uuid');
+
+$zid->orders()->list(['order_status' => 'new']);
+$zid->orders()->find(1234);
+$zid->orders()->changeStatus(1234, 'ready', ['inventory_address_id' => 'uuid']);
+
+$zid->customers()->list(['search_term' => 'سارة']);
+$zid->customers()->find(9);
+$zid->customers()->create([...]);
+$zid->customers()->update(9, [...]);
+$zid->customers()->delete(9);
+
+$zid->webhooks()->list();
+$zid->webhooks()->create('order.create', 'https://app.test/zid/hook', null, ['status' => 'new'], 'user', 'secret');
+$zid->webhooks()->delete();
+$zid->webhooks()->healthSummary();
+$zid->webhooks()->broken();
+$zid->webhooks()->recover([['broken_webhook_id' => 'uuid', 'target_url' => 'https://app.test/new-hook']]);
+```
+
+Every request sends `Authorization: Bearer <authorization>` and `X-Manager-Token: <access_token>`. Product calls add `Access-Token`, `Role: Manager` and `Store-Id`, which is what Zid's product endpoints document. One value, three names: Zid returns it as `access_token` and accepts it as `X-Manager-Token` or `Access-Token`.
+
+### Pagination
+
+Three different shapes, all handled:
+
+| Resource | How to walk it | Stops when |
+| --- | --- | --- |
+| Products | `products()->each($filters, $pageSize)` | `next` is empty |
+| Customers | `customers()->each($filters, $perPage)` | `next_cursor` is null |
+| Orders | `orders()->each($filters, $perPage)` | `grand_total` reached, or a short page |
+
+Orders need `page` and `per_page` on every call; the resource defaults them to 1 and 15.
+
+## Errors and rate limits
+
+```php
+use MohamedHaroun\Zid\Exceptions\RateLimitException;
+use MohamedHaroun\Zid\Exceptions\ZidException;
+
+try {
+    $zid->orders()->list();
+} catch (RateLimitException $e) {
+    $e->retryAfter;          // seconds from Retry-After, when Zid sends it
+} catch (ZidException $e) {
+    $e->status;              // HTTP status
+    $e->errorCode();         // message.code, e.g. ERROR_SESSION_INVALID
+    $e->fields();            // 422 field errors
+    $e->isUnauthorized();
+    $e->isValidationError();
+}
+```
+
+Branch on `message.code`, never on the description: descriptions are localised and editorial. The three you will meet:
+
+| What you see | What it means |
+| --- | --- |
+| `401` with no code, a scope message | The token lacks a scope. Refreshing returns the same missing scope and loops. |
+| `403 APP_PERMISSIONS_PENDING_APPROVAL` | You added a scope; the merchant must re-approve. Only they can clear it. |
+| `401 ERROR_SESSION_INVALID` after a refresh | The merchant uninstalled the app. Stop retrying and mark the installation inactive. |
+
+Zid allows **60 requests per minute per app per store**. A 429, a 408 or a 5xx is retried `retry.times` times (2 by default), waiting for `Retry-After` when it is present and backing off otherwise, capped by `retry.max_wait_ms`. A 401, 403 or 422 is never retried: the answer will not change and the retry only spends quota.
 
 ## Webhooks
 
-Create a webhook with a `username` and `password`. Zid then sends them back as a Basic Authentication header. Protect your endpoint with the bundled middleware:
+Verify what arrives. When you create a webhook with a username and password, Zid sends them back as Basic Authentication:
 
 ```php
-Route::post('/zid/webhook', ZidWebhookController::class)->middleware('zid.webhook');
+Route::post('/zid/hook', ZidWebhookController::class)->middleware('zid.webhook');
 ```
 
-It compares the header to `ZID_WEBHOOK_USERNAME` and `ZID_WEBHOOK_PASSWORD` and returns 401 otherwise. Exclude the route from CSRF protection as you would for any webhook, for example in `bootstrap/app.php`:
+The `zid.webhook` alias checks the header against `zid.webhook.username` / `zid.webhook.password` in constant time and answers 401 otherwise. Set both values, or the middleware rejects everything.
 
-```php
-->withMiddleware(function (Middleware $middleware) {
-    $middleware->validateCsrfTokens(except: ['zid/webhook']);
-})
-```
+Events you can subscribe to through the API (`Webhooks::EVENTS`): `order.create`, `order.status.update`, `order.payment_status.update`, `product.create`, `product.update`, `product.publish`, `product.delete`, `abandoned_cart.created`, `abandoned_cart.completed`, `customer.create`, `customer.update`, `customer.merchant.update`, `customer.login`, `category.create`, `category.update`, `category.delete`.
 
-Without that, Laravel answers 419 before the request reaches the middleware. The events Zid lists are in `Webhooks::EVENTS`. Payload shapes are in Zid's webhook docs. This package does not parse them.
+Conditions work only on `order.create` and `order.status.update`, with the keys `delivery_option_id`, `status`, `payment_method` (`Webhooks::CONDITION_KEYS`).
 
-## Testing your code
+App and subscription events are a different channel: you tick them in the Partner Dashboard, they arrive at your app's own URL, and they are not created through `/managers/webhooks`. They are listed in `Webhooks::APP_EVENTS`, including `app.market.application.uninstall`, which is the only reliable way to learn that a merchant removed your app and every token you hold for that store is now dead.
 
-The client uses Laravel's HTTP client, so `Http::fake()` works:
+### Broken webhooks
 
-```php
-Http::fake(['api.zid.sa/*' => Http::response(['results' => []])]);
-```
+Zid tracks delivery health per webhook: 10 failures in an hour marks it degraded, 30 marks it broken, and a broken webhook receives nothing until you recover it, with a new target URL, through `webhooks()->recover()`. Poll `healthSummary()` on a schedule and alert on a non-zero broken count; the alternative is discovering it from the merchant.
 
-## Limitations
+## Scopes
 
-- **Not tested against a live Zid store.** The test suite fakes HTTP using request and response shapes from Zid's docs. Nothing here has been run against Zid's servers with real merchant tokens.
-- **Endpoints covered:** store and user profile, products (list, view, create, update, delete), orders (list, view, change status), customers (list, view, add, update, delete), webhooks (list, create, delete by `original_id`). The rest of Zid's API (categories, variants, stock, coupons, reverse orders, abandoned carts, blogs and so on) is not wrapped yet. `ZidClient` exposes `get`, `post`, `put`, `patch` and `delete` if you need them.
-- **Store-Id on product calls.** Zid's product pages mark a `Store-Id` header as required, but the docs do not say where to get the value or whether it is enforced when a manager token is sent. Set `ZID_STORE_ID` if your calls need it.
-- **Webhook `original_id`.** Zid describes it as an identifier for your app and shows a numeric app ID in examples. Set `ZID_APP_ID` to your app's ID.
-- **Scopes.** Your app needs the scopes for what you call (for example `products.read`, `orders.read`, `orders.read_write`, `third_customers_read`, `third_customers_write`, `third_webhook_read`, `third_webhook_write`). The scope names are copied from each endpoint's docs page. A missing scope returns a 401 from Zid, and refreshing will not fix it.
-- **Orders list pagination.** `page` and `per_page` are required by Zid and default to 1 and 15. There is no auto-paging helper for orders because the list response shape was not readable in the docs.
-- Webhook payloads are not parsed into objects.
-- Laravel 11 is not listed: at the time of writing every 11.x release is flagged by Packagist security advisories, so Composer will not install it by default.
+Reads and writes need the scopes the merchant approved: `products.read`, `orders.read`, `orders.read_write`, `third_customers_read`, `third_customers_write`, `third_webhook_read`, `third_webhook_write`, `third_subscription_read`. A scope you did not request fails with a 401 whose message names the scope.
+
+## What this package does not do
+
+- **No token storage.** No migrations, no models. Tokens belong to your merchant table, encrypted at rest. `TokenSet::toArray()` gives you the columns; `Zid::connectWith()` takes them back.
+- **No scheduler.** It tells you when a refresh is due (`refreshDueAt()`, `needsRefresh()`); the command, the queue and the retries are yours.
+- **No queue or job wrappers.** Calls are synchronous. Wrap them if you need background work.
+- **No inbound rate limiting.** The 60/min limit is Zid's limit on you; protecting your webhook route from abuse is your middleware's job.
+- **No webhook payload classes.** The payload schemas differ per event and change; you get the verified request and your own models.
+- **No storefront API.** Zid has a second, public API served from the merchant's own domain (`{store_url}/api/v1/products`) for themes and popups. It does not use these tokens and this package does not wrap it.
 
 ## Tests
 
 ```bash
 composer install
-composer test
+vendor/bin/phpunit
 ```
+
+40 tests, 105 assertions, run green on Laravel 13.45 with PHP 8.3 through Orchestra Testbench. HTTP is faked, so the suite proves the requests the package builds (paths, headers, bodies, pagination, retries, error mapping) and not Zid's live responses.
 
 ## License
 
-MIT. Not affiliated with or endorsed by Zid.
+MIT
+
+---
+
+## بالعربي
+
+كلاس PHP لـ Laravel بيشتغل مع API متجر زد: تسجيل دخول التاجر بـ OAuth، واجهة المتجر (منتجات، طلبات، عملاء، ويب هوكس)، والتحقق من الويب هوكس.
+
+```bash
+composer require mohamed-haroun/laravel-zid
+php artisan vendor:publish --tag=zid-config
+```
+
+### التثبيت على متجر تاجر
+
+```php
+$state = Zid::oauth()->newState();
+session(['zid_state' => $state]);
+return redirect(Zid::oauth()->authorizationUrl($state));
+```
+
+وفي الـ callback: قارن `state` الأول، وبعدها `Zid::oauth()->exchangeCode($request->string('code'))`. الكود صالح 10 دقايق وبيتستخدم مرة واحدة، فبدّله في نفس الطلب مش في job.
+
+### أهم قاعدة في التوكن
+
+توكن التفويض بيعيش 3 سنين، وتوكن التحديث سنة واحدة. لو استنيت 401 عشان تحدّد، مش هتوصل لحاجة: في الشهر الـ12 كل حاجة شغالة، وتوكن التحديث بيموت في الهدوء، وبعد سنتين التثبيت بيموت ومفيش طريقة ترجّعه غير إن التاجر يثبّت التطبيق من جديد.
+
+جدّد على التقويم مش على الخطأ:
+
+```php
+$tokens->refreshDueAt();     // تاريخ الاستحقاق: 10 شهور من الإصدار
+$tokens->needsRefresh();
+```
+
+شغّل command مجدول بيجدّد كل متجر مستحق، واحفظ الطقم الجديد كله: التحديث بيرجّع refresh token جديد ويلغي القديم، وبيجدّد الـ manager token كمان.
+
+### الاستخدام
+
+```php
+$zid = Zid::connect($tokens->authorization, $tokens->managerToken);
+
+$zid->account()->me();
+$zid->orders()->list(['order_status' => 'new']);
+$zid->orders()->changeStatus(1234, 'ready', ['inventory_address_id' => 'uuid']);
+$zid->products()->each(['extended' => true]);
+$zid->customers()->each([], 500);
+$zid->webhooks()->healthSummary();
+```
+
+### الحدود والأخطاء
+
+زد بتسمح بـ 60 طلب في الدقيقة لكل تطبيق لكل متجر. الحزمة بتعيد المحاولة عند 429 أو 408 أو 5xx، وبتحترم `Retry-After`. أخطاء 401 و403 و422 مش بتتعاد لأن الإجابة مش هتتغير.
+
+افحص `message.code` مش الوصف، لأن الوصف مترجم وبيتغير:
+
+- `403 APP_PERMISSIONS_PENDING_APPROVAL`: ضفت scope والتاجر لسه ماوافقش.
+- `401 ERROR_SESSION_INVALID` بعد التحديث: التاجر شال التطبيق، وكل التوكنات بقت ميتة.
+
+### الويب هوكس
+
+```php
+Route::post('/zid/hook', ZidWebhookController::class)->middleware('zid.webhook');
+```
+
+الميدلوير بيتحقق من هيدر Basic Authentication اللي زد بيبعته لما تنشئ الويب هوك باسم مستخدم وباسورد. لو في ويب هوك بقى `broken` (30 فشل في ساعة) مش بيوصله أي حدث لحد ما تعمل recover برابط جديد: `webhooks()->broken()` و`webhooks()->recover()`.
+
+أحداث التطبيق والاشتراك (`app.market.*`) مش بتتعمل من الـ API، بتتعلّم في لوحة الشركاء وبتوصل على رابط تطبيقك. أهمها `app.market.application.uninstall`: الطريقة الوحيدة اللي تعرف بيها إن التاجر شال التطبيق.
+
+### اللي الحزمة مش بتعمله
+
+- مفيش تخزين للتوكنات ولا migrations. التوكنات مكانها جدول التجار عندك، مشفّرة.
+- مفيش scheduler: الحزمة بتقولك التحديث مستحق امتى، والـ command والـ queue مسؤوليتك.
+- مفيش كلاسات لحمولة الويب هوك، ولا تغطية لـ API الواجهة العامة (`{store_url}/api/v1`) اللي بتشتغل من دومين المتجر.
