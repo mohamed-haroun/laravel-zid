@@ -2,6 +2,8 @@
 
 namespace MohamedHaroun\Zid\Resources;
 
+use Generator;
+
 class Orders extends Resource
 {
     /**
@@ -27,6 +29,36 @@ class Orders extends Resource
     public function list(array $filters = []): array
     {
         return $this->client->get('managers/store/orders', $filters + ['page' => 1, 'per_page' => 15]);
+    }
+
+    /**
+     * Walk every page of List Orders. Zid pages by number here, not by cursor:
+     * stop when a page comes back shorter than per_page.
+     *
+     * @param  array<string, mixed>  $filters  Do not pass page or per_page.
+     * @return Generator<int, array<string, mixed>>
+     */
+    public function each(array $filters = [], int $perPage = 100): Generator
+    {
+        $page = 1;
+        $seen = 0;
+        $total = null;
+
+        do {
+            $response = $this->list($filters + ['page' => $page, 'per_page' => $perPage]);
+            $orders = $response['orders'] ?? [];
+
+            foreach ($orders as $order) {
+                $seen++;
+                yield $order;
+            }
+
+            if (is_numeric($response['grand_total'] ?? null)) {
+                $total = (int) $response['grand_total'];
+            }
+
+            $page++;
+        } while ($orders !== [] && ($total === null ? count($orders) >= $perPage : $seen < $total));
     }
 
     /**
