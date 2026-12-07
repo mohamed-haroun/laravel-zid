@@ -40,6 +40,18 @@ return [
     'timeout' => env('ZID_TIMEOUT', 30),
 
     /*
+    | Zid allows 60 requests per minute per app per store. A 429 or a 5xx is
+    | retried this many extra times, waiting for Retry-After when Zid sends it
+    | and backing off otherwise. 401, 403 and 422 are never retried: the answer
+    | will not change and the retry only spends the quota.
+    */
+    'retry' => [
+        'times' => env('ZID_RETRY_TIMES', 2),
+        'sleep_ms' => env('ZID_RETRY_SLEEP_MS', 500),
+        'max_wait_ms' => env('ZID_RETRY_MAX_WAIT_MS', 5000),
+    ],
+
+    /*
     | Webhook verification. If you pass a username and password when you
     | create a webhook, Zid sends them back as a Basic Authentication header.
     | The VerifyZidWebhook middleware checks that header against these values.
