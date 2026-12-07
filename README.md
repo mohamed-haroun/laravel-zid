@@ -187,6 +187,10 @@ vendor/bin/phpunit
 
 40 tests, 105 assertions, run green on Laravel 13.45 with PHP 8.3 through Orchestra Testbench. HTTP is faked, so the suite proves the requests the package builds (paths, headers, bodies, pagination, retries, error mapping) and not Zid's live responses.
 
+## Further reading
+
+[Building a Laravel client for Zid's API: the parts the docs don't spell out](https://dev.to/mohamedharoun/building-a-laravel-client-for-zids-api-the-parts-the-docs-dont-spell-out-445) walks through the token refresh trap, the headers that are not uniform, the per-app rate limit and the two webhook gotchas this package works around.
+
 ## License
 
 MIT
