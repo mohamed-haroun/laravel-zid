@@ -1,5 +1,7 @@
 # laravel-zid
 
+Part of [Arabikit](https://mohamed-haroun.github.io/arabikit/), Arabic-first Laravel packages.
+
 A Laravel client for the Zid (زد) store API: OAuth for merchant installs, the merchant API, webhook verification, and the operational bits that decide whether an integration survives its first year.
 
 [العربية](#بالعربي) | English
