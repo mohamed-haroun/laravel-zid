@@ -3,6 +3,7 @@
 namespace MohamedHaroun\Zid\Auth;
 
 use Carbon\CarbonImmutable;
+use Carbon\CarbonInterface;
 
 /**
  * The token response from https://oauth.zid.sa/oauth/token.
@@ -19,6 +20,7 @@ final class TokenSet
         public readonly ?string $refreshToken,
         public readonly ?CarbonImmutable $expiresAt,
         public readonly string $tokenType = 'Bearer',
+        public readonly ?CarbonImmutable $issuedAt = null,
     ) {
     }
 
@@ -35,7 +37,31 @@ final class TokenSet
             refreshToken: isset($payload['refresh_token']) ? (string) $payload['refresh_token'] : null,
             expiresAt: $expiresIn !== null ? CarbonImmutable::now()->addSeconds($expiresIn) : null,
             tokenType: (string) ($payload['token_type'] ?? 'Bearer'),
+            issuedAt: CarbonImmutable::now(),
         );
+    }
+
+    /**
+     * The refresh token lives one year, two years less than the authorization
+     * token, so refreshing when a request fails with 401 never happens: the
+     * authorization token is still valid at month 12. Zid's advice is to refresh
+     * on a calendar, around every 10 months. This is the date to schedule on.
+     */
+    public function refreshDueAt(int $months = 10): ?CarbonImmutable
+    {
+        return $this->issuedAt?->addMonthsNoOverflow($months);
+    }
+
+    public function needsRefresh(?CarbonInterface $now = null, int $months = 10): bool
+    {
+        $due = $this->refreshDueAt($months);
+
+        return $due !== null && ($now ?? CarbonImmutable::now())->greaterThanOrEqualTo($due);
+    }
+
+    public function isExpired(?CarbonInterface $now = null): bool
+    {
+        return $this->expiresAt !== null && ($now ?? CarbonImmutable::now())->greaterThanOrEqualTo($this->expiresAt);
     }
 
     /**
@@ -49,6 +75,7 @@ final class TokenSet
             'access_token' => $this->managerToken,
             'refresh_token' => $this->refreshToken,
             'expires_at' => $this->expiresAt?->toIso8601String(),
+            'issued_at' => $this->issuedAt?->toIso8601String(),
         ];
     }
 }
