@@ -42,6 +42,23 @@ final class TokenSet
     }
 
     /**
+     * Rebuild a set you stored with toArray(). The other half of that round trip.
+     *
+     * @param  array<string, mixed>  $data
+     */
+    public static function fromArray(array $data): self
+    {
+        return new self(
+            authorization: (string) ($data['authorization'] ?? ''),
+            managerToken: (string) ($data['access_token'] ?? ''),
+            refreshToken: isset($data['refresh_token']) ? (string) $data['refresh_token'] : null,
+            expiresAt: isset($data['expires_at']) ? CarbonImmutable::parse((string) $data['expires_at']) : null,
+            tokenType: (string) ($data['token_type'] ?? 'Bearer'),
+            issuedAt: isset($data['issued_at']) ? CarbonImmutable::parse((string) $data['issued_at']) : null,
+        );
+    }
+
+    /**
      * The refresh token lives one year, two years less than the authorization
      * token, so refreshing when a request fails with 401 never happens: the
      * authorization token is still valid at month 12. Zid's advice is to refresh

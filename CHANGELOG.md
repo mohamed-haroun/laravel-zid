@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.1.0 - 2026-12-08
+
+Refreshing is safe to run more than once now. Zid rotates the refresh token and revokes the old one, so two processes refreshing the same store at the same moment meant the second one presented a revoked token and the merchant was logged out. The package owns the refresh, and one process at a time runs it.
+
+### Added
+
+- **`zid:refresh-tokens`**, one scheduled command that refreshes every store whose ten months are up. `--store=` narrows it to one store. Set `ZID_REFRESH_SCHEDULE=true` and the package schedules it daily itself; otherwise add the `Schedule::command` line to your app.
+- **`TokenStore`**, a three method contract (`storeIds()`, `get()`, `put()`) that you bind to your merchant table. The package still stores nothing.
+- **`TokenRefresher`**, which takes a cache lock named `zid:token-refresh:{storeId}` before it does anything, reads the stored set again inside the lock, and only writes after Zid has answered. A lock it cannot take returns `RefreshResult::held()` with no token set, so a caller cannot mistake the token that is about to be revoked for a fresh one. `zid.refresh.wait` (5 seconds) makes a second process wait for the lock instead of giving up.
+- **`RefreshResult`**, with `refreshed`, `not_due`, `held` and `missing`.
+- **`Zid::forStore($storeId)`**, a client built from the stored set that never refreshes, for queue workers and request handlers.
+- **`TokenSet::fromArray()`**, the other half of `toArray()`.
+- Config: `zid.refresh` (`months`, `lock`, `lock_ttl`, `wait`, `store`, `schedule`), and the README section on all of it in both languages.
+
+### Changed
+
+- `composer.json` requires `illuminate/console` for the command.
+- `Zid` takes an optional `TokenStore` as its third constructor argument. Existing calls are unaffected, and `OAuth::refresh()` is unchanged: it is still an explicit call that hands back a set and persists nothing.
+
+### Tests
+
+- 56 tests, 186 assertions, green on Laravel 13.45 with PHP 8.3. The concurrent case runs two real PHP processes against a file cache and a file token store, both refreshing the same store at once: exactly one refresh token is spent and the other process ends up with `not_due`. Removing the lock, or the re-read inside the lock, makes that test fail.
+
 ## 1.0.0 - 2026-12-07
 
 First stable release. Checked endpoint by endpoint against Zid's docs on 7 December 2026.

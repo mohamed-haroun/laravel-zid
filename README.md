@@ -27,6 +27,7 @@ Built against Zid's docs as they stand on 7 December 2026.
 'store_id' => env('ZID_STORE_ID'),          // sent as Store-Id on product calls
 'timeout' => env('ZID_TIMEOUT', 30),
 'retry' => ['times' => 2, 'sleep_ms' => 500, 'max_wait_ms' => 5000],
+'refresh' => ['months' => 10, 'lock' => 'zid:token-refresh', 'lock_ttl' => 120, 'wait' => 5, 'store' => null, 'schedule' => false],
 'webhook' => ['username' => env('ZID_WEBHOOK_USERNAME'), 'password' => env('ZID_WEBHOOK_PASSWORD')],
 ```
 
@@ -67,7 +68,88 @@ $tokens->needsRefresh($now);      // true once that date passes
 $tokens->isExpired($now);         // authorization token expiry
 ```
 
-Run a scheduled command that refreshes every store where `needsRefresh()` is true, then persist the whole new set: a refresh returns a new refresh token, revokes the old one, and reissues the manager token too.
+### Refreshing under a lock
+
+A refresh returns a new refresh token and revokes the old one. Two processes refreshing the same store at the same moment means the second one presents a revoked token, gets an error, and the merchant is logged out of your app. That is not a race you can retry your way out of, so the package owns the refresh and lets one process at a time run it.
+
+Tell it where your tokens live. The package still stores nothing itself:
+
+```php
+// app/Providers/AppServiceProvider.php
+use MohamedHaroun\Zid\Auth\TokenStore;
+
+public function register(): void
+{
+    $this->app->bind(TokenStore::class, \App\Support\MerchantTokenStore::class);
+}
+```
+
+```php
+// app/Support/MerchantTokenStore.php
+namespace App\Support;
+
+use App\Models\Merchant;
+use MohamedHaroun\Zid\Auth\TokenSet;
+use MohamedHaroun\Zid\Auth\TokenStore;
+
+class MerchantTokenStore implements TokenStore
+{
+    public function storeIds(): array
+    {
+        return Merchant::query()->whereNotNull('zid_refresh_token')->pluck('zid_store_id')->all();
+    }
+
+    public function get(string $storeId): ?TokenSet
+    {
+        $merchant = Merchant::query()->where('zid_store_id', $storeId)->first();
+
+        return $merchant?->zid_tokens === null ? null : TokenSet::fromArray($merchant->zid_tokens);
+    }
+
+    public function put(string $storeId, TokenSet $tokens): void
+    {
+        Merchant::query()->where('zid_store_id', $storeId)->update(['zid_tokens' => $tokens->toArray()]);
+    }
+}
+```
+
+Cast `zid_tokens` as `encrypted:array` in the model, and add a `zid_refresh_token` column or whatever your query needs to find the stores worth looking at.
+
+Then one scheduled command does all the refreshing:
+
+```bash
+php artisan zid:refresh-tokens                 # every store in the TokenStore
+php artisan zid:refresh-tokens --store=8812    # one store
+```
+
+```php
+// routes/console.php. Or set ZID_REFRESH_SCHEDULE=true and the package schedules it daily itself.
+Schedule::command('zid:refresh-tokens')->daily();
+```
+
+Daily is fine: a store only does work on the day it passes its ten month mark. For each store the command takes a cache lock named `zid:token-refresh:{storeId}` (config `zid.refresh.lock`) before it reads anything, and `TokenRefresher::refresh()` reports what happened:
+
+| Result | What it means |
+| --- | --- |
+| `refreshed` | Zid answered with a new set and it is stored |
+| `not_due` | The stored set is younger than `zid.refresh.months`, nothing was sent |
+| `held` | Another process holds the store's lock. Nothing was read or written |
+| `missing` | The store has no tokens stored |
+
+`held` carries no token set, on purpose. The set that was there a moment ago is the one the other process is about to revoke, so handing it back would let a caller treat a dead token as a fresh one. With `zid.refresh.wait` at its default of 5 seconds the command waits for the lock first, then reads the store again: the process that waited normally finds the new set already written and sends nothing at all.
+
+Reads never refresh. A queue worker that needs a client reads the stored set:
+
+```php
+$zid = Zid::forStore($merchant->zid_store_id);
+```
+
+`forStore()` reads the tokens and builds a client. It never calls the token endpoint, so the only thing in your app that spends a refresh token is the scheduled command.
+
+Two things to get right:
+
+- The lock needs a cache store that every process shares: redis, database, file or memcached. The `array` store lives in one process and cannot hold a lock across workers. Set `zid.refresh.store` when your default is not shared.
+- A failed refresh throws and stores nothing. The merchant keeps the tokens they have, the command exits non-zero so your scheduler can alert, and the next run tries again.
 
 ## Calling the merchant API
 
@@ -171,8 +253,8 @@ Reads and writes need the scopes the merchant approved: `products.read`, `orders
 
 ## What this package does not do
 
-- **No token storage.** No migrations, no models. Tokens belong to your merchant table, encrypted at rest. `TokenSet::toArray()` gives you the columns; `Zid::connectWith()` takes them back.
-- **No scheduler.** It tells you when a refresh is due (`refreshDueAt()`, `needsRefresh()`); the command, the queue and the retries are yours.
+- **No token storage.** No migrations, no models. Tokens belong to your merchant table, encrypted at rest. `TokenSet::toArray()` gives you the columns, `TokenSet::fromArray()` takes them back, and `Zid::connectWith()` builds the client.
+- **No scheduler running unless you ask for it.** `zid:refresh-tokens` is the command and the lock is in the package, but the schedule is yours: `ZID_REFRESH_SCHEDULE=true` hands it to the package, or you add the `Schedule::command` line yourself.
 - **No queue or job wrappers.** Calls are synchronous. Wrap them if you need background work.
 - **No inbound rate limiting.** The 60/min limit is Zid's limit on you; protecting your webhook route from abuse is your middleware's job.
 - **No webhook payload classes.** The payload schemas differ per event and change; you get the verified request and your own models.
@@ -185,7 +267,9 @@ composer install
 vendor/bin/phpunit
 ```
 
-40 tests, 105 assertions, run green on Laravel 13.45 with PHP 8.3 through Orchestra Testbench. HTTP is faked, so the suite proves the requests the package builds (paths, headers, bodies, pagination, retries, error mapping) and not Zid's live responses.
+56 tests, 186 assertions, run green on Laravel 13.45 with PHP 8.3 through Orchestra Testbench. HTTP is faked, so the suite proves the requests the package builds (paths, headers, bodies, pagination, retries, error mapping) and not Zid's live responses.
+
+The refresh lock is tested against two real PHP processes sharing a file cache and a file token store, both trying to refresh the same store at once: one spends the refresh token, the other finds the new set and sends nothing. Take the lock out, or take the re-read inside the lock out, and that test fails.
 
 ## Further reading
 
@@ -227,7 +311,54 @@ $tokens->refreshDueAt();     // تاريخ الاستحقاق: 10 شهور من 
 $tokens->needsRefresh();
 ```
 
-شغّل command مجدول بيجدّد كل متجر مستحق، واحفظ الطقم الجديد كله: التحديث بيرجّع refresh token جديد ويلغي القديم، وبيجدّد الـ manager token كمان.
+### التحديث تحت lock
+
+التحديث بيرجّع refresh token جديد ويلغي القديم. لو اتنين processes جدّدوا نفس المتجر في نفس اللحظة، التاني بيبعت توكن ملغي، الطلب بيفشل، والتاجر بيتطرد بره التطبيق. ده مش خطأ بيتصلّح بإعادة المحاولة، فالباكدج هي اللي بتعمل التحديث، وprocess واحد بس لكل متجر.
+
+قولها التوكنات فين. الباكدج لسه مش بتخزّن حاجة:
+
+```php
+// app/Providers/AppServiceProvider.php
+$this->app->bind(TokenStore::class, \App\Support\MerchantTokenStore::class);
+```
+
+الـ`TokenStore` فيها تلات methods: `storeIds()` بترجّع المتاجر اللي عايز تفحصها، و`get($storeId)` بترجّع `TokenSet` أو `null`، و`put($storeId, $tokens)` بتحفظ الطقم الجديد. اقرأ الطقم المخزّن بـ`TokenSet::fromArray()` واكتبه بـ`toArray()`، واعمل cast للعمود `encrypted:array`.
+
+وبعدها command واحد مجدول بيعمل الشغل كله:
+
+```bash
+php artisan zid:refresh-tokens                 # كل المتاجر
+php artisan zid:refresh-tokens --store=8812    # متجر واحد
+```
+
+```php
+// routes/console.php. أو حط ZID_REFRESH_SCHEDULE=true والباكدج تجدوله يومي بنفسها.
+Schedule::command('zid:refresh-tokens')->daily();
+```
+
+يومي عادي: المتجر مش بيعمل حاجة غير في اليوم اللي بيخلص فيه الـ10 شهور. الـcommand بياخد cache lock اسمه `zid:token-refresh:{storeId}` قبل ما يقرأ أي حاجة، والنتيجة واحدة من أربعة:
+
+| النتيجة | معناها |
+| --- | --- |
+| `refreshed` | زد ردت بطقم جديد واتحفظ |
+| `not_due` | الطقم المخزّن أحدث من المدة، ومفيش أي طلب اتبعت |
+| `held` | process تاني ماسك اللوك. مفيش قراية ولا كتابة |
+| `missing` | مفيش توكنات مخزّنة للمتجر ده |
+
+`held` بترجّع من غير أي توكنات، وده مقصود: التوكن اللي كان موجود قبل لحظة هو اللي الـprocess التاني بيلغيه، فلو رجّعناه ممكن حد يستخدمه كأنه جديد. و`zid.refresh.wait` (5 ثواني افتراضي) بيخلّي الـcommand يستنى اللوك الأول ويقرأ المخزّن تاني، واللي استنى عادةً بيلاقي الطقم الجديد متحفظ فمش بيبعت حاجة.
+
+القراءة مش بتجدّد أبداً. أي queue worker محتاج client بيعمل كده:
+
+```php
+$zid = Zid::forStore($merchant->zid_store_id);
+```
+
+`forStore()` بتقرأ المخزّن وتبني client، ومش بتلمس token endpoint. يعني الحاجة الوحيدة اللي بتصرف refresh token هي الـcommand المجدول.
+
+حاجتين لازم يتظبطوا:
+
+- اللوك محتاج cache store مشترك بين كل الـprocesses: redis أو database أو file أو memcached. الـ`array` عايش جوه process واحد ومش بيحمل لوك بين workers. حط `zid.refresh.store` لو الافتراضي مش مشترك.
+- لو التحديث فشل بيرمي exception ومش بيكتب حاجة. التاجر بيفضل معاه التوكنات اللي عنده، والـcommand بيرجع بخطأ عشان الـscheduler ينبّهك، والمحاولة الجاية بتجرّب تاني.
 
 ### الاستخدام
 
@@ -264,5 +395,5 @@ Route::post('/zid/hook', ZidWebhookController::class)->middleware('zid.webhook')
 ### اللي الحزمة مش بتعمله
 
 - مفيش تخزين للتوكنات ولا migrations. التوكنات مكانها جدول التجار عندك، مشفّرة.
-- مفيش scheduler: الحزمة بتقولك التحديث مستحق امتى، والـ command والـ queue مسؤوليتك.
+- مفيش scheduler شغال لوحده: فيه command `zid:refresh-tokens` واللوك جوه الباكدج، لكن الجدولة عليك. `ZID_REFRESH_SCHEDULE=true` بيسلّمها للباكدج، أو تضيف سطر `Schedule::command` بنفسك.
 - مفيش كلاسات لحمولة الويب هوك، ولا تغطية لـ API الواجهة العامة (`{store_url}/api/v1`) اللي بتشتغل من دومين المتجر.

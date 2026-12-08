@@ -52,6 +52,24 @@ return [
     ],
 
     /*
+    | Token refresh. Zid rotates the refresh token on every refresh and revokes
+    | the old one, so two processes refreshing the same store at the same moment
+    | means the second one presents a revoked token and the merchant is logged
+    | out. zid:refresh-tokens takes a cache lock per store before it refreshes,
+    | so only one process ever refreshes a store. The lock needs a cache store
+    | that every process shares: redis, database, file or memcached. The array
+    | store is per process and cannot hold a lock across workers.
+    */
+    'refresh' => [
+        'months' => env('ZID_REFRESH_MONTHS', 10),
+        'lock' => env('ZID_REFRESH_LOCK', 'zid:token-refresh'),
+        'lock_ttl' => env('ZID_REFRESH_LOCK_TTL', 120),
+        'wait' => env('ZID_REFRESH_LOCK_WAIT', 5),
+        'store' => env('ZID_REFRESH_CACHE_STORE'),
+        'schedule' => env('ZID_REFRESH_SCHEDULE', false),
+    ],
+
+    /*
     | Webhook verification. If you pass a username and password when you
     | create a webhook, Zid sends them back as a Basic Authentication header.
     | The VerifyZidWebhook middleware checks that header against these values.

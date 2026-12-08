@@ -57,6 +57,27 @@ class TokenSetTest extends TestCase
         $this->assertFalse($tokens->isExpired());
     }
 
+    public function test_from_array_reads_what_to_array_wrote(): void
+    {
+        CarbonImmutable::setTestNow('2026-01-01 00:00:00');
+
+        $stored = TokenSet::fromResponse([
+            'authorization' => 'a', 'access_token' => 'm', 'refresh_token' => 'r', 'expires_in' => 60,
+        ])->toArray();
+
+        $tokens = TokenSet::fromArray($stored);
+
+        $this->assertSame('a', $tokens->authorization);
+        $this->assertSame('m', $tokens->managerToken);
+        $this->assertSame('r', $tokens->refreshToken);
+        $this->assertSame('Bearer', $tokens->tokenType);
+        $this->assertTrue($tokens->issuedAt->equalTo(CarbonImmutable::parse($stored['issued_at'])));
+        $this->assertTrue($tokens->expiresAt->equalTo(CarbonImmutable::parse($stored['expires_at'])));
+        $this->assertSame('2026-11-01', $tokens->refreshDueAt()->toDateString());
+
+        CarbonImmutable::setTestNow();
+    }
+
     public function test_to_array_round_trips_the_fields(): void
     {
         CarbonImmutable::setTestNow('2026-01-01 00:00:00');
